@@ -4,6 +4,7 @@ import math
 import os
 import tempfile
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 import boto3
@@ -12,13 +13,12 @@ import pyarrow.parquet as pq
 from botocore.exceptions import BotoCoreError, ClientError
 
 from chris_adiat_adapter import __version__
-from chris_adiat_adapter.schemas import DETECTOR_CONTROLS_CONTRACT_VERSION
 from chris_adiat_adapter.legacy_xml_artifacts import (
     LEGACY_XML_CONTENT_TYPE,
     LegacyXmlArtifactWriter,
     legacy_xml_export_config,
 )
-
+from chris_adiat_adapter.schemas import DETECTOR_CONTROLS_CONTRACT_VERSION
 
 ARTIFACT_SCHEMA_VERSION = 1
 PARQUET_ROW_GROUP_SIZE = 512
@@ -539,7 +539,42 @@ def _lerp(first, second, amount):
     ]
 
 
-def _put_object(client, path, *, bucket, object_key, content_type, metadata, immutable):
+def publish_result_record(
+    record, *, bucket, object_key, attempt_id, lease_generation, s3_client=None
+):
+    """Write a completed execution record in the supplied attempt directory."""
+    parts = object_key.split("/")
+    token = f"{lease_generation}-{uuid.UUID(str(attempt_id))}"
+    if (
+        type(lease_generation) is not int
+        or lease_generation < 1
+        or not bucket
+        or "/" in bucket
+        or any(part in {"", ".", ".."} for part in parts)
+        or parts.count(".attempts") != 1
+        or parts[-3:] != [".attempts", token, "result-record.json"]
+        or not isinstance(record, bytes)
+        or not record
+    ):
+        raise ArtifactPublicationError(
+            "result record requires its exact attempt object target"
+        )
+    checksum = hashlib.sha256(record).hexdigest()
+    _put_object(
+        s3_client or _s3_client(),
+        record,
+        bucket=bucket,
+        object_key=object_key,
+        content_type="application/json",
+        metadata={"sha256": checksum},
+        immutable=True,
+    )
+    return {"sha256": checksum, "size_bytes": len(record)}
+
+
+def _put_object(
+    client, content, *, bucket, object_key, content_type, metadata, immutable
+):
     if immutable:
         existing = _existing_checksum(client, bucket, object_key)
         if existing is not None:
@@ -548,12 +583,17 @@ def _put_object(client, path, *, bucket, object_key, content_type, metadata, imm
                     "immutable artifact already exists with a different checksum"
                 )
             return
-    with path.open("rb") as body:
+    if isinstance(content, bytes):
+        stream, size = nullcontext(content), len(content)
+    else:
+        size = content.stat().st_size
+        stream = content.open("rb")
+    with stream as body:
         kwargs = {
             "Bucket": bucket,
             "Key": object_key,
             "Body": body,
-            "ContentLength": path.stat().st_size,
+            "ContentLength": size,
             "ContentType": content_type,
             "Metadata": metadata,
         }
