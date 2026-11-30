@@ -7,19 +7,18 @@ from copy import deepcopy
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
-
-from chris_adiat_adapter.parquet_artifacts import (
-    ArtifactPublicationError,
-    ObservationArtifactWriter,
-    PARQUET_ROW_GROUP_SIZE,
-    publish_prepared_observation_artifact,
-    publish_observation_artifact,
-    TransientArtifactPublicationError,
-)
 from chris_adiat_adapter.legacy_xml_artifacts import (
     write_legacy_xml_from_parquet,
 )
-
+from chris_adiat_adapter.parquet_artifacts import (
+    PARQUET_ROW_GROUP_SIZE,
+    ArtifactPublicationError,
+    ObservationArtifactWriter,
+    TransientArtifactPublicationError,
+    publish_observation_artifact,
+    publish_prepared_observation_artifact,
+    publish_result_record,
+)
 
 RUN_ID = "50df8cac-5ff8-47b5-8f02-745857db4821"
 FLIGHT_ID = "ab538a6a-64c5-4d0b-87f9-2480461048c5"
@@ -45,7 +44,8 @@ class MemoryS3:
                 {"Error": {"Code": "PreconditionFailed", "Message": "exists"}},
                 "PutObject",
             )
-        payload = kwargs["Body"].read()
+        body = kwargs["Body"]
+        payload = body if isinstance(body, bytes) else body.read()
         self.objects[key] = {
             "Body": payload,
             "Metadata": dict(kwargs.get("Metadata") or {}),
@@ -60,6 +60,31 @@ class MemoryS3:
                 "HeadObject",
             )
         return {"Metadata": item["Metadata"], "ContentLength": len(item["Body"])}
+
+
+def test_result_record_is_immutable_and_bound_to_its_attempt():
+    s3 = MemoryS3()
+    record = b'{"status":"succeeded"}'
+    target = {
+        "bucket": "processed",
+        "object_key": f"mission/.attempts/2-{RUN_ID}/result-record.json",
+        "attempt_id": RUN_ID,
+        "lease_generation": 2,
+        "s3_client": s3,
+    }
+    expected = {"sha256": hashlib.sha256(record).hexdigest(), "size_bytes": len(record)}
+    assert publish_result_record(record, **target) == expected
+    assert publish_result_record(record, **target) == expected
+    assert len(s3.put_calls) == 1
+    assert s3.put_calls[0]["IfNoneMatch"] == "*"
+    stored = s3.objects["processed", target["object_key"]]
+    assert stored["Body"] == record
+    assert stored["ContentType"] == "application/json"
+    with pytest.raises(ArtifactPublicationError, match="different checksum"):
+        publish_result_record(b'{"status":"failed"}', **target)
+    with pytest.raises(ArtifactPublicationError, match="exact attempt"):
+        publish_result_record(record, **{**target, "lease_generation": 3})
+    assert len(s3.put_calls) == 1
 
 
 def _payload():
