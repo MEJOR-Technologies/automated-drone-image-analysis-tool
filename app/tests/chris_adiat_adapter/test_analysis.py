@@ -1253,3 +1253,34 @@ def test_cancellation_after_source_completion_prevents_artifact_publication(tmp_
     assert state["cancelled"]
     assert result["status"] == "cancelled"
     assert "persistence" not in result
+
+
+def test_batch_worker_uses_sqs_for_checkpoints_with_scheduler_fallback(monkeypatch):
+    from unittest.mock import Mock
+    from chris_adiat_adapter import batch_worker
+
+    broker = Mock()
+    worker = Mock()
+    queue = "https://sqs.eu-central-1.amazonaws.com/123456789012/test-pipeline-progress"
+    monkeypatch.setenv("CHRIS_ADIAT_SQS_PROGRESS_QUEUE_URL", queue)
+    monkeypatch.setattr(batch_worker, "_progress_client", lambda: broker)
+    payload = {"task_id": "job", "attempt_id": "attempt", "lease_generation": 3}
+    event = {
+        "task_id": "job", "attempt_id": "attempt", "checkpoint_sequence": 7,
+        "total_algorithm_runs": 4, "completed_algorithm_runs": 2,
+        "event": "source_terminal", "source_media_id": "capture",
+    }
+    callback = batch_worker._progress_callback(worker, payload)
+    callback(event)
+    request = broker.send_message.call_args.kwargs
+    assert request["QueueUrl"] == queue
+    checkpoint = json.loads(request["MessageBody"])
+    assert checkpoint["lease_generation"] == 3
+    assert checkpoint["sequence"] == 7
+    assert checkpoint["percent"] == 50
+    assert checkpoint["summary"] == "source_terminal source=capture"
+    worker.log_event.assert_not_called()
+
+    broker.send_message.side_effect = TimeoutError()
+    callback(event)
+    worker.log_event.assert_called_once_with(batch_worker.PROGRESS_TOPIC, event)
