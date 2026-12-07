@@ -102,7 +102,8 @@ def _progress_client():
     return boto3.client(
         "sqs",
         config=Config(
-            connect_timeout=2, read_timeout=3,
+            connect_timeout=2,
+            read_timeout=3,
             retries={"total_max_attempts": 2},
             ignore_configured_endpoint_urls=True,
         ),
@@ -148,16 +149,18 @@ def _publish_checkpoint(queue_url, generation, event):
             summary.append(f"{label}={str(event[field])[:128]}")
     _progress_client().send_message(
         QueueUrl=queue_url,
-        MessageBody=json.dumps({
-            "task_id": event["task_id"],
-            "attempt_id": event["attempt_id"],
-            "lease_generation": generation,
-            "sequence": event["checkpoint_sequence"],
-            "stage": "execute_analysis",
-            "percent": percent,
-            "summary": " ".join(summary),
-            "occurred_at": datetime.now(timezone.utc).isoformat(),
-        }),
+        MessageBody=json.dumps(
+            {
+                "task_id": event["task_id"],
+                "attempt_id": event["attempt_id"],
+                "lease_generation": generation,
+                "sequence": event["checkpoint_sequence"],
+                "stage": "execute_analysis",
+                "percent": percent,
+                "summary": " ".join(summary),
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ),
     )
 
 

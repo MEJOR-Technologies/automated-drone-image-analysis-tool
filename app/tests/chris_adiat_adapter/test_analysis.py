@@ -1266,9 +1266,13 @@ def test_batch_worker_uses_sqs_for_checkpoints_with_scheduler_fallback(monkeypat
     monkeypatch.setattr(batch_worker, "_progress_client", lambda: broker)
     payload = {"task_id": "job", "attempt_id": "attempt", "lease_generation": 3}
     event = {
-        "task_id": "job", "attempt_id": "attempt", "checkpoint_sequence": 7,
-        "total_algorithm_runs": 4, "completed_algorithm_runs": 2,
-        "event": "source_terminal", "source_media_id": "capture",
+        "task_id": "job",
+        "attempt_id": "attempt",
+        "checkpoint_sequence": 7,
+        "total_algorithm_runs": 4,
+        "completed_algorithm_runs": 2,
+        "event": "source_terminal",
+        "source_media_id": "capture",
     }
     callback = batch_worker._progress_callback(worker, payload)
     callback(event)
