@@ -1,5 +1,9 @@
+import json
 import multiprocessing
+import os
 import time
+from datetime import datetime, timezone
+from functools import lru_cache
 
 from chris_adiat_adapter import __version__
 from chris_adiat_adapter.analysis import (
@@ -32,7 +36,7 @@ def run(payload):
     # encoding, transport, checkpoint acceptance, and durable persistence.
     result = run_batch(
         payload,
-        progress_callback=_progress_callback(worker),
+        progress_callback=_progress_callback(worker, payload),
         apply_result_byte_limit=False,
         cancellation_check=_cancellation_check(worker),
     )
@@ -90,14 +94,74 @@ def _noop_progress(_event):
     return None
 
 
-def _progress_callback(worker):
+@lru_cache(maxsize=1)
+def _progress_client():
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "sqs",
+        config=Config(
+            connect_timeout=2,
+            read_timeout=3,
+            retries={"total_max_attempts": 2},
+            ignore_configured_endpoint_urls=True,
+        ),
+    )
+
+
+def _progress_callback(worker, payload):
     if worker is None:
         return _noop_progress
 
+    queue_url = os.environ.get("CHRIS_ADIAT_SQS_PROGRESS_QUEUE_URL")
+    generation = payload.get("lease_generation") if isinstance(payload, dict) else None
+
     def callback(event):
+        if queue_url and type(generation) is int and generation > 0:
+            try:
+                if (
+                    event["task_id"] == payload["task_id"]
+                    and event["attempt_id"] == payload["attempt_id"]
+                ):
+                    _publish_checkpoint(queue_url, generation, event)
+                    return
+            except Exception:
+                # The existing scheduler publisher can retry a checkpoint.
+                # PostgreSQL rejects duplicate sequence numbers after an ambiguous send.
+                pass
         worker.log_event(PROGRESS_TOPIC, event)
 
     return callback
+
+
+def _publish_checkpoint(queue_url, generation, event):
+    total = int(event.get("total_algorithm_runs") or 0)
+    processed = int(event.get("processed_algorithm_runs") or 0)
+    if not processed:
+        processed = int(event.get("completed_algorithm_runs") or 0) + int(
+            event.get("failed_algorithm_runs") or 0
+        )
+    percent = max(0, min(100, round(processed * 100 / total))) if total > 0 else None
+    summary = [str(event.get("event") or "progress")[:128]]
+    for field, label in (("source_media_id", "source"), ("algorithm", "algorithm")):
+        if event.get(field):
+            summary.append(f"{label}={str(event[field])[:128]}")
+    _progress_client().send_message(
+        QueueUrl=queue_url,
+        MessageBody=json.dumps(
+            {
+                "task_id": event["task_id"],
+                "attempt_id": event["attempt_id"],
+                "lease_generation": generation,
+                "sequence": event["checkpoint_sequence"],
+                "stage": "execute_analysis",
+                "percent": percent,
+                "summary": " ".join(summary),
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ),
+    )
 
 
 def _worker_metadata(
