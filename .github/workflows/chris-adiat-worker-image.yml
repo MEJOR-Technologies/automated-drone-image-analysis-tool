@@ -47,13 +47,21 @@ jobs:
   build:
     if: github.event_name == 'pull_request'
     needs: adapter-tests
-    runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
-      - name: Set up Docker Buildx
+      - &buildx
+        name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
 
       - name: Build worker image
@@ -61,30 +69,31 @@ jobs:
         with:
           context: .
           file: Dockerfile.chris
+          platforms: linux/${{ matrix.arch }}
           push: false
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=worker-${{ matrix.arch }}
+          cache-to: type=gha,scope=worker-${{ matrix.arch }},mode=max
 
-  publish:
+  # Keep the detector self-test on native hardware for both architectures.
+  publish-amd64:
     if: github.event_name != 'pull_request'
     needs: adapter-tests
     runs-on: ubuntu-latest
-    permissions:
+    env:
+      ARCH: amd64
+    permissions: &push-permissions
       contents: read
       packages: write
-      id-token: write
-      attestations: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
-
-      - name: Log in to GHCR
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps: &publish-platform
+      - *checkout
+      - *buildx
+      - &login
+        name: Log in to GHCR
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
         with:
           registry: ghcr.io
@@ -102,28 +111,68 @@ jobs:
             type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=tag
 
-      - name: Build and push
+      - name: Push platform image by digest
         id: build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: .
           file: Dockerfile.chris
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ env.ARCH }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=worker-${{ env.ARCH }}
+          cache-to: type=gha,scope=worker-${{ env.ARCH }},mode=max
+
+  publish-arm64:
+    if: github.event_name != 'pull_request'
+    needs: adapter-tests
+    runs-on: ubuntu-24.04-arm
+    env:
+      ARCH: arm64
+    permissions: *push-permissions
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps: *publish-platform
+
+  publish:
+    needs: [publish-amd64, publish-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - *buildx
+      - *login
+      - name: Publish both platforms under the release tags
+        id: index
+        env:
+          TAGS: ${{ needs.publish-amd64.outputs.tags }}
+          AMD64_DIGEST: ${{ needs.publish-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.publish-arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] || tags+=(--tag "$tag")
+          done <<< "$TAGS"
+          (( ${#tags[@]} > 0 ))
+          docker buildx imagetools create "${tags[@]}" --metadata-file index.json \
+            "$IMAGE_NAME@$AMD64_DIGEST" "$IMAGE_NAME@$ARM64_DIGEST"
+          digest=$(jq -er '."containerimage.descriptor".digest' index.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Attest published image provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-name: ${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
 
       - name: Print image digest
         run: |
           echo "Image: $IMAGE_NAME"
-          echo "Digest: ${{ steps.build.outputs.digest }}"
+          echo "Digest: ${{ steps.index.outputs.digest }}"
